@@ -564,6 +564,9 @@ class BambuClientStore {
     }
     async disconnectAll() {
         const disconnectPromises = [];
+        for (const [key, printer] of [...this.connectingPrinters]) {
+            this.discardPrinter(key, printer);
+        }
         for (const printer of this.printers.values()) {
             disconnectPromises.push((async () => {
                 try {
