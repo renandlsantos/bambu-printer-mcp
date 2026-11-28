@@ -211,3 +211,20 @@ test('discard clears the MQTT reconnect timer armed after offline is emitted', a
   clients[0].emit('client:connect');
   assert.equal(store.printers.has(key), false);
 });
+
+test('disconnectAll discards pending connections and ignores their late connect events', async t => {
+  const { clients, closes } = simulatedClients(t, { connect: () => new Promise(() => {}) });
+  const store = new BambuImplementation().printerStore;
+  const pending = store.getPrinter(host, serial, token);
+  const rejected = assert.rejects(Promise.race([
+    pending,
+    delay(100).then(() => { throw new Error('connection is still pending'); }),
+  ]), /disconnected before initial connection/);
+  await store.disconnectAll();
+  await rejected;
+  assert.deepEqual(closes.get(clients[0]), [true]);
+  assert.equal(store.connectingPrinters.size, 0);
+  assert.equal(store.initialConnectionPromises.size, 0);
+  clients[0].emit('client:connect');
+  assert.equal(store.printers.size, 0);
+});
