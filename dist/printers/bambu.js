@@ -450,7 +450,7 @@ class BambuClientStore {
             this.clearPrinterState(key);
         }
         // MQTT arms its reconnect timer after emitting offline; close after that stack unwinds.
-        queueMicrotask(() => { void printer.disconnect(true).catch(() => { }); });
+        void Promise.resolve().then(() => printer.disconnect(true)).catch(() => { });
     }
     /** The merged report of a connected printer and when it last arrived; none before the first report. */
     getCachedReportWithTime(host, serial, token) {
@@ -559,7 +559,8 @@ class BambuClientStore {
             this.discardPrinter(key, printer);
             return;
         }
-        this.discardPrinter(getPrinterKey(printer.config.host, printer.config.serialNumber, printer.config.accessToken), printer);
+        // Not cached: the key is unused, since discardPrinter only clears state this client still owns.
+        this.discardPrinter("", printer);
     }
     async disconnectAll() {
         const disconnectPromises = [];
