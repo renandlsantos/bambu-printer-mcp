@@ -418,6 +418,9 @@ class BambuClientStore {
 
   private printers: Map<string, BambuClient> = new Map();
   private initialConnectionPromises: Map<string, Promise<void>> = new Map();
+  private connectingPrinters: Map<string, BambuClient> = new Map();
+  private discardedPrinters = new WeakSet<BambuClient>();
+  private connectionRejectors = new WeakMap<BambuClient, (error: Error) => void>();
   private reportSnapshots: Map<string, Record<string, any>> = new Map();
   /** When the last MQTT report for each printer arrived (ms since epoch). */
   private reportTimes: Map<string, number> = new Map();
@@ -462,6 +465,7 @@ class BambuClientStore {
   /** Merges the printer's reports into its snapshot as they arrive (tests feed a client without a connection). */
   private watchReports(printer: BambuClient, host: string, serial: string, key: string): void {
     printer.on("rawMessage", (_topic, payload) => {
+      if (this.discardedPrinters.has(printer)) return;
       try {
         const parsed = JSON.parse(payload.toString());
         const printMessage = parsed?.print;
@@ -477,6 +481,7 @@ class BambuClientStore {
     // bambu-node passes its whole merged report and then what changed. Only the change is merged here, so a field the
     // printer has not sent again (the previous job's layer) is not copied back over this merge's own reset.
     printer.on("printer:dataUpdate", (_data, changed) => {
+      if (this.discardedPrinters.has(printer)) return;
       if (!changed || typeof changed !== "object") return;
       this.updateReportSnapshot(key, changed);
       this.reportObserved(host, serial, key);
@@ -492,11 +497,29 @@ class BambuClientStore {
   private clearPrinterState(key: string): void {
     this.printers.delete(key);
     this.initialConnectionPromises.delete(key);
+    this.connectingPrinters.delete(key);
     this.reportSnapshots.delete(key);
     this.reportTimes.delete(key);
     this.refreshTimes.delete(key);
     this.initialReportPromises.delete(key);
     this.initialReportResolvers.delete(key);
+  }
+
+  private discardPrinter(key: string, printer: BambuClient, error?: Error): void {
+    if (this.discardedPrinters.has(printer)) return;
+    this.discardedPrinters.add(printer);
+    const reject = this.connectionRejectors.get(printer);
+    this.connectionRejectors.delete(printer);
+    if (reject && error) reject(error);
+    // MQTT emits offline before the error that explains it (connack timeout), so let connect() reject with it first.
+    else if (reject) setImmediate(() => reject(new Error(
+      `Bambu client at ${printer.config.host} disconnected before initial connection completed.`
+    )));
+    if (this.printers.get(key) === printer || this.connectingPrinters.get(key) === printer) {
+      this.clearPrinterState(key);
+    }
+    // MQTT arms its reconnect timer after emitting offline; close after that stack unwinds.
+    void Promise.resolve().then(() => printer.disconnect(true)).catch(() => {});
   }
 
   /** The merged report of a connected printer and when it last arrived; none before the first report. */
@@ -578,39 +601,50 @@ class BambuClientStore {
       serialNumber: serial,
       accessToken: token,
     });
+    this.connectingPrinters.set(key, printer);
+    const discardedConnection = new Promise<never>((_resolve, reject) => {
+      this.connectionRejectors.set(printer, reject);
+    });
     this.ensureInitialReportPromise(key);
 
     this.watchReports(printer, host, serial, key);
 
     printer.on("client:connect", () => {
+      if (this.discardedPrinters.has(printer)) return;
+      this.connectionRejectors.delete(printer);
       this.printers.set(key, printer);
       this.initialConnectionPromises.delete(key);
+      this.connectingPrinters.delete(key);
     });
 
-    printer.on("client:error", () => {
-      this.clearPrinterState(key);
+    printer.on("client:error", (error) => {
+      this.discardPrinter(key, printer, error);
     });
 
     printer.on("client:disconnect", () => {
-      this.clearPrinterState(key);
+      this.discardPrinter(key, printer);
     });
 
-    const connectPromise = printer.connect().then(() => {});
-    this.initialConnectionPromises.set(key, connectPromise);
+    const connectPromise = Promise.race([printer.connect(), discardedConnection]).then(() => {});
+    if (this.connectingPrinters.get(key) === printer) this.initialConnectionPromises.set(key, connectPromise);
 
     try {
       await connectPromise;
       return printer;
     } catch (error) {
-      this.clearPrinterState(key);
+      this.discardPrinter(key, printer);
       throw error;
     }
   }
 
   forgetPrinter(printer: BambuClient): void {
-    for (const [key, cached] of this.printers) {
-      if (cached === printer) this.clearPrinterState(key);
+    for (const [key, cached] of [...this.printers, ...this.connectingPrinters]) {
+      if (cached !== printer) continue;
+      this.discardPrinter(key, printer);
+      return;
     }
+    // Not cached: the key is unused, since discardPrinter only clears state this client still owns.
+    this.discardPrinter("", printer);
   }
 
   async disconnectAll(): Promise<void> {
@@ -631,6 +665,7 @@ class BambuClientStore {
     await Promise.allSettled(disconnectPromises);
     this.printers.clear();
     this.initialConnectionPromises.clear();
+    this.connectingPrinters.clear();
     this.reportSnapshots.clear();
     this.reportTimes.clear();
     this.refreshTimes.clear();
