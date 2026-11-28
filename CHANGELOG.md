@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Force-close discarded MQTT clients after connection failures, errors, disconnects and explicit removal so they stop reconnecting. Ignore late events from discarded clients and preserve replacement clients and their cached state.
+- Close discarded clients after MQTT finishes arming its reconnect timer, and reject pending initial connections when they disconnect without an error event.
+
 ## [1.1.105] – 2026-11-27
 
 ### Changed
